@@ -2,15 +2,22 @@ const mongoose = require("mongoose");
 const express = require("express");
 const cors = require("cors");
 const fs = require("fs");
+const https = require("https");
 const createCSVWriter = require("csv-writer").createObjectCsvWriter;
 const { requireAuth } = require("./middleware/auth");
 const User = require("./models/User");
 const jwt = require("jsonwebtoken");
 const cookieParser = require("cookie-parser");
-const nodemailer = require("nodemailer");
+// Removed nodemailer - now using Brevo API directly
 const { BlobServiceClient } = require('@azure/storage-blob');
 //const { getBlobSasUrl } = require("./lib/SASURL");
 require("dotenv").config();
+
+// Debug: Log environment variables (mask sensitive data)
+console.log("Environment variables loaded:");
+console.log("BREVO_API_KEY:", process.env.BREVO_API_KEY ? `${process.env.BREVO_API_KEY.substring(0, 10)}... (${process.env.BREVO_API_KEY.length} chars)` : "NOT SET");
+console.log("BREVO_SENDER_NAME:", process.env.BREVO_SENDER_NAME || "NOT SET");
+console.log("BREVO_SENDER_EMAIL:", process.env.BREVO_SENDER_EMAIL || "NOT SET");
 
 
 const app = express();
@@ -31,33 +38,143 @@ const createToken = (user, department) => {
   return jwt.sign({ user, department }, process.env.SECRET_KEY, { expiresIn: maxAge });
 };
 
-// Setup Brevo transporter
-const transporter = nodemailer.createTransport({
-  host: process.env.BREVO_SMTP_HOST,
-  port: Number(process.env.BREVO_SMTP_PORT),
-  secure: false,
-  auth: {
-    user: process.env.BREVO_SMTP_USER,
-    pass: process.env.BREVO_SMTP_PASS,
-  },
-});
-
-// Function to send emails via Brevo
+// Function to send emails via Brevo API
 const sendEmail = async (recipient, subject, htmlContent) => {
-  const mailOptions = {
-    from: `"${process.env.BREVO_SENDER_NAME}" <${process.env.BREVO_SENDER_EMAIL}>`,
-    to: recipient,
+  // Validate required environment variables
+  const apiKey = process.env.BREVO_API_KEY?.trim();
+  const senderName = process.env.BREVO_SENDER_NAME?.trim();
+  const senderEmail = process.env.BREVO_SENDER_EMAIL?.trim();
+
+  // Debug: Log what we found
+  console.log("Checking environment variables:");
+  console.log("BREVO_API_KEY exists:", !!process.env.BREVO_API_KEY);
+  console.log("BREVO_API_KEY value length:", process.env.BREVO_API_KEY?.length || 0);
+  console.log("BREVO_SENDER_NAME exists:", !!process.env.BREVO_SENDER_NAME);
+  console.log("BREVO_SENDER_EMAIL exists:", !!process.env.BREVO_SENDER_EMAIL);
+
+  if (!apiKey) {
+    console.error("BREVO_API_KEY environment variable is not set");
+    console.error("Available env vars starting with BREVO:", Object.keys(process.env).filter(k => k.startsWith('BREVO')));
+    return { success: false, error: new Error("BREVO_API_KEY is not configured. Please check your .env file in the csetechutsav25_user_admin_backend folder.") };
+  }
+  if (!senderEmail) {
+    console.error("BREVO_SENDER_EMAIL environment variable is not set");
+    return { success: false, error: new Error("BREVO_SENDER_EMAIL is not configured") };
+  }
+  if (!senderName) {
+    console.error("BREVO_SENDER_NAME environment variable is not set");
+    return { success: false, error: new Error("BREVO_SENDER_NAME is not configured") };
+  }
+
+  // Brevo API endpoint
+  const apiUrl = "https://api.brevo.com/v3/smtp/email";
+
+  // Email payload for Brevo API
+  const emailData = {
+    sender: {
+      name: senderName,
+      email: senderEmail,
+    },
+    to: [
+      {
+        email: recipient,
+      },
+    ],
     subject: subject,
-    html: htmlContent,
+    htmlContent: htmlContent,
   };
 
   try {
-    const info = await transporter.sendMail(mailOptions);
-    console.log("Email sent: %s", info.messageId);
-    return { success: true, messageId: info.messageId };
+    // Use fetch if available (Node.js 18+), otherwise use https module
+    let response, responseData;
+    
+    if (typeof fetch !== 'undefined') {
+      // Node.js 18+ has fetch built-in
+      response = await fetch(apiUrl, {
+        method: "POST",
+        headers: {
+          "api-key": apiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(emailData),
+      });
+      responseData = await response.json();
+    } else {
+      // Fallback for older Node.js versions using https module
+      const result = await new Promise((resolve, reject) => {
+        const url = new URL(apiUrl);
+        const postData = JSON.stringify(emailData);
+        
+        const options = {
+          hostname: url.hostname,
+          port: 443,
+          path: url.pathname,
+          method: 'POST',
+          headers: {
+            'api-key': apiKey,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Content-Length': Buffer.byteLength(postData)
+          }
+        };
+
+        const req = https.request(options, (res) => {
+          let data = '';
+          res.on('data', (chunk) => {
+            data += chunk;
+          });
+          res.on('end', () => {
+            try {
+              const parsed = JSON.parse(data);
+              resolve({ 
+                ok: res.statusCode >= 200 && res.statusCode < 300, 
+                status: res.statusCode, 
+                data: parsed 
+              });
+            } catch (e) {
+              reject(e);
+            }
+          });
+        });
+
+        req.on('error', (e) => {
+          reject(e);
+        });
+
+        req.write(postData);
+        req.end();
+      });
+      
+      response = { ok: result.ok, status: result.status };
+      responseData = result.data;
+    }
+
+    if (!response.ok) {
+      console.error("Brevo API error:", {
+        status: response.status,
+        error: responseData,
+      });
+
+      let errorMessage = "Failed to send email. ";
+      if (response.status === 401) {
+        errorMessage += "Invalid API key. Please check your BREVO_API_KEY.";
+      } else if (response.status === 400) {
+        errorMessage += `Invalid request: ${responseData.message || JSON.stringify(responseData)}`;
+      } else if (response.status === 403) {
+        errorMessage += "API key doesn't have permission to send emails.";
+      } else {
+        errorMessage += `Error: ${responseData.message || `HTTP ${response.status}`}`;
+      }
+
+      return { success: false, error: new Error(errorMessage) };
+    }
+
+    console.log("Email sent successfully:", responseData);
+    return { success: true, messageId: responseData.messageId || "sent" };
   } catch (error) {
     console.error("Error sending email:", error);
-    return { success: false, error };
+    return { success: false, error: error };
   }
 };
 
